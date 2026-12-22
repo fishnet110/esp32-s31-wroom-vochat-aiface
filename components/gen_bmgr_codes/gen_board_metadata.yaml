@@ -1,0 +1,141 @@
+version: 1
+board: esp_vocat_s31_board
+chip: esp32s31
+
+devices:
+  lcd_power:
+    type: power_ctrl
+    sub_type: gpio
+    peripherals:
+    - gpio_power_lcd
+
+  lcd_brightness:
+    type: ledc_ctrl
+    peripherals:
+    - ledc_backlight
+
+  audio_power:
+    type: power_ctrl
+    sub_type: gpio
+    peripherals:
+    - gpio_codec_power
+
+  audio_dac:
+    type: audio_codec
+    peripherals:
+    - i2s_audio_out
+    - i2c_master
+
+  audio_adc:
+    type: audio_codec
+    peripherals:
+    - i2s_audio_in
+    - i2c_master
+
+  display_lcd:
+    type: display_lcd
+    sub_type: spi
+    peripherals:
+    - spi_display
+    dependencies:
+      espressif/esp_lcd_st77916: '*'
+    io:
+      reset_gpio_num: 60
+      cs_gpio_num: 43
+      dc_gpio_num: 40
+
+  lcd_touch:
+    type: lcd_touch
+    sub_type: i2c
+    peripherals:
+    - i2c_master
+    dependencies:
+      espressif/esp_lcd_touch_cst816s: '*'
+    io:
+      int_gpio_num: 42
+
+  cam_power:
+    type: power_ctrl
+    sub_type: gpio
+    peripherals:
+    - gpio_cam_power
+
+  camera:
+    type: camera
+    sub_type: dvp
+    peripherals:
+    - i2c_master
+    io:
+      data_io_0: 57
+      data_io_1: 49
+      data_io_2: 50
+      data_io_3: 48
+      data_io_4: 56
+      data_io_5: 55
+      data_io_6: 54
+      data_io_7: 47
+      vsync_io: 8
+      de_io: 53
+      pclk_io: 51
+      xclk_io: 52
+
+peripherals:
+  i2c_master:
+    type: i2c
+    role: master
+    io:
+      sda_io_num: 1
+      scl_io_num: 0
+
+  i2s_audio_out:
+    type: i2s
+    role: master
+    format: std-out
+    io:
+      bclk: 16
+      ws: 18
+      dout: 35
+      din: 19
+
+  i2s_audio_in:
+    type: i2s
+    role: master
+    format: std-in
+    io:
+      bclk: 16
+      ws: 18
+      dout: 35
+      din: 19
+
+  gpio_codec_power:
+    type: gpio
+    role: io
+    io:
+      pin: 17
+
+  ledc_backlight:
+    type: ledc
+    io:
+      gpio_num: 46
+
+  gpio_power_lcd:
+    type: gpio
+    role: io
+    io:
+      pin: 9
+
+  gpio_cam_power:
+    type: gpio
+    role: io
+    io:
+      pin: 10
+
+  spi_display:
+    type: spi
+    role: master
+    io:
+      mosi_io_num: 38
+      miso_io_num: 44
+      sclk_io_num: 39
+      quadwp_io_num: 37
+      quadhd_io_num: 45

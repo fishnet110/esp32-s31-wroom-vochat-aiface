@@ -10,8 +10,10 @@
 #include <stdbool.h>
 
 /* Forward declaration suffices: this header only returns a pointer to an LVGL
- * object; the full lvgl.h is not required by every TU that includes us. */
-typedef struct _lv_obj_t lv_obj_t;
+ * object; the full lvgl.h is not required by every TU that includes us.
+ * LVGL 9.2.2 names the struct lv_obj_t (not _lv_obj_t); keep this in sync or
+ * TUs that include lvgl.h first fail with "conflicting types for lv_obj_t". */
+typedef struct lv_obj_t lv_obj_t;
 
 #ifdef __cplusplus
 extern "C" {

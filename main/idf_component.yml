@@ -11,6 +11,11 @@ dependencies:
   espressif/esp_xiaozhi:
     path: ../components/esp_xiaozhi
 
+  # Pin LVGL to the 9.2.x line the project was developed against. Unpinned it
+  # resolves to 9.6.x, whose deprecated LV_ASSERT_HANDLER_INCLUDE #warning is
+  # turned into an error by -Werror=cpp under ESP-IDF 6.2.
+  lvgl/lvgl: "~9.2.2"
+
   ## Required IDF version
   idf:
     version: '>=5.5.0'

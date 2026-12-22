@@ -27,3 +27,7 @@ tools_probe_*
 Thumbs.db
 .vscode/
 .idea/
+
+# Keep reproducible build inputs for the private project
+!dependencies.lock
+!components/gen_bmgr_codes/

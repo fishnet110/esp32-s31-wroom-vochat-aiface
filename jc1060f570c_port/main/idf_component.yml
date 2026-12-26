@@ -1,0 +1,6 @@
+dependencies:
+  espressif/esp_board_manager: ^0.7.0
+  guition/guition_boards: "*"
+  espressif/esp_lvgl_adapter: '*'
+  lvgl/lvgl: "^9.2.2"
+  idf: '>=6.2.0'

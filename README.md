@@ -84,5 +84,9 @@ An offline-wake + cloud-chat AI pet built on the **ESP32-S31-WROOM-1** (Espressi
 ### Build
 See the Chinese section above; use `idf.py set-target esp32s31`, `idf.py reconfigure`, `idf.py gen-bmgr-config -b esp_vocat_s31_board`, then `idf.py build flash`.
 
+## 相关移植 (Related Ports)
+
+- **JC1060F570C (I&W Y)**：ESP32-S31 一体板移植。独立工程源码见 [`jc1060f570c_port/`](jc1060f570c_port/)（当前主目标为阶段三 v7.1 麦克风录音回放），板型文档见 [`docs/jc1060f570c/`](docs/jc1060f570c/)（移植改动清单 / 出厂固件分析 / 技术资料汇总）。
+
 ## License
 Component licenses follow their upstream projects (Espressif esp_xiaozhi, esp_board_manager, LVGL, esp-sr, etc.). Project application code: Apache-2.0.

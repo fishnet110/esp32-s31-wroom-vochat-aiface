@@ -43,3 +43,45 @@ CONFIG_LV_USE_IMGFONT=y
 # needs large glyph offsets; without it the 30px font fails with
 # "-Werror=overflow" on bitmap_index and a LV_FONT_FMT_TXT_LARGE #error.
 CONFIG_LV_FONT_FMT_TXT_LARGE=y
+
+# ============ Phase 5: RJ45 Ethernet (IP101 PHY, RMII) ============
+# 引脚取自 JC1060F570-FactoryDemo (network.md / sdkconfig), 与原理图一致;
+# 与现有显示/I2S/触摸引脚均无冲突. PHY 地址自动探测 (-1).
+CONFIG_ETHERNET_INTERNAL_SUPPORT=y
+CONFIG_ETHERNET_PHY_INTERFACE_RMII=y
+CONFIG_ETHERNET_RMII_CLK_INPUT=y
+CONFIG_ETHERNET_RMII_CLK_GPIO=13
+CONFIG_ETHERNET_RMII_TX_EN_GPIO=12
+CONFIG_ETHERNET_RMII_TXD0_GPIO=8
+CONFIG_ETHERNET_RMII_TXD1_GPIO=9
+CONFIG_ETHERNET_RMII_CRS_DV_GPIO=15
+CONFIG_ETHERNET_RMII_RXD0_GPIO=19
+CONFIG_ETHERNET_RMII_RXD1_GPIO=18
+CONFIG_ETHERNET_MDC_GPIO=53
+CONFIG_ETHERNET_MDIO_GPIO=10
+CONFIG_ETHERNET_PHY_RST_GPIO=17
+CONFIG_ETHERNET_PHY_IP101=y
+CONFIG_ETHERNET_PHY_ADDR=-1
+
+# Phase 5: SNTP 双服务器冗余 (默认上限 1, 代码里配了 ntp.aliyun.com + cn.ntp.org.cn)
+CONFIG_LWIP_SNTP_MAX_SERVERS=2
+
+# ============ Phase 5: 离线唤醒词 (esp-sr WakeNet9) ============
+# "你好小智" (wn9_nihaoxiaozhi_tts). 模型数据从 flash model 分区读取
+# (MODEL_DATA_PATH 默认 MODEL_IN_FLASH); 模型镜像用 esp-sr 自带
+# model/pack_model.py 打包后烧到 model 分区偏移.
+CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y
+
+# ============ Phase 5: USB MSC (TF 卡 -> PC U盘) ============
+# 高速 Type-C 口 (HS OTG, 与烧录用的 Serial/JTAG 口物理分离).
+# 配置与 FactoryDemo 一致: MSC 使能 + 4KB 缓冲.
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_MSC_BUFSIZE=4096
+
+# ============ Phase 5: 蓝牙 (BLE only + NimBLE host) ============
+# ESP32-S31 内置 BLE 控制器 (SOC_BT_SUPPORTED=1). 只用 BLE, 不启用经典蓝牙,
+# host 选 NimBLE (比 Bluedroid 省内存). 当前仅广播 "Xiaozhi-AI", 无 GATT 服务.
+# 注: BTDM_CTRL_MODE_* 为 ESP32 经典蓝牙专用符号, s31 上不存在, 不写.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=n
+CONFIG_BT_NIMBLE_ENABLED=y

@@ -24,4 +24,19 @@ dependencies:
   # esp_xiaozhi lives in ../components/esp_xiaozhi (auto-registered by IDF);
   # its own idf_component.yml pulls esp_websocket_client / cjson / mqtt / mcp-c-sdk.
 
+  # Phase 5: RJ45 Ethernet (IP101 PHY, RMII). Kconfig-driven pin config
+  # (CONFIG_ETHERNET_RMII_*_GPIO in sdkconfig.defaults) + ethernet_init_all().
+  espressif/ethernet_init: ^1.3.0
+
+  # Phase 5: USB MSC (把 TF 卡作为 USB 大容量存储暴露给 PC, 走高速 Type-C 口).
+  # components/usb_storage (FactoryDemo 裁剪版) 依赖此组件的 tinyusb_msc 高层 API.
+  espressif/esp_tinyusb: ^2.2.1
+
+  # Phase 5: offline wake word ("你好小智", WakeNet9) via the esp-sr AFE.
+  # Pinned to 2.4.4 — the version FactoryDemo validated on the GCC-16 toolchain.
+  # esp-sr >=2.5 pulls esp-dl 3.3.11, which fails to compile under GCC 16
+  # (-Werror=non-c-typedef-for-linkage) and bloats the image by ~1.7 MB.
+  # 2.4.4 bundles its own dl_lib (no external esp-dl) and supports ESP32-S31.
+  espressif/esp-sr: ==2.4.4
+
   idf: '>=6.2.0'

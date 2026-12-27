@@ -55,6 +55,27 @@ static EventGroupHandle_t s_wifi_evt = NULL;
 static bool s_wifi_inited = false;
 static SemaphoreHandle_t s_prov_done = NULL;
 static char s_saved_ssid[33] = {0};
+/* Phase 5: 以太网优先策略开关。以太网拿到 IP 时置 false, DISCONNECTED 事件
+ * 不再自动重连 (避免双链路抢默认路由); 以太网掉线时恢复 true 并回退重连。 */
+static volatile bool s_wifi_auto_reconnect = true;
+
+void wifi_set_auto_reconnect(bool enabled)
+{
+    s_wifi_auto_reconnect = enabled;
+    ESP_LOGI(TAG, "wifi auto-reconnect %s", enabled ? "enabled" : "disabled");
+}
+
+void wifi_fallback_on_eth_lost(void)
+{
+    s_wifi_auto_reconnect = true;
+    if (s_wifi_inited) {
+        ESP_LOGI(TAG, "ETH lost -> WiFi fallback reconnect");
+        esp_wifi_connect();
+    } else {
+        ESP_LOGW(TAG, "ETH lost but WiFi was never initialized (no creds?) - "
+                 "reboot with a WiFi AP available to provision");
+    }
+}
 
 /* One DISCONNECTED event must NOT fail the connect attempt: WiFi drops once
  * during association (roaming, transient RF, AP busy). We re-issue
@@ -68,6 +89,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(s_wifi_evt, WIFI_CONNECTED_BIT);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (!s_wifi_auto_reconnect) {
+            return;   /* Phase 5: 以太网优先期间, 不自动重连 Wi-Fi */
+        }
         /* Keep the link trying in the background. esp_wifi_connect() is async
          * and the WiFi driver applies its own backoff between association
          * attempts, so this does not create a tight loop even on a burst of

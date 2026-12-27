@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -33,6 +34,16 @@ void provisioning_enter(void);
 
 /** Hide the provisioning overlay (top layer) so the chat UI underneath shows. */
 void provisioning_hide_screen(void);
+
+/* ---- Phase 5: Ethernet-preferred strategy ---- */
+
+/** Disable/enable the background WiFi auto-reconnect (ETH owns the default
+ *  route while it has an IP; see phase5_main p5_eth_event_handler). */
+void wifi_set_auto_reconnect(bool enabled);
+
+/** Called when Ethernet loses its IP: re-enable WiFi auto-reconnect and, if
+ *  the WiFi driver was initialized, re-issue a connect attempt. */
+void wifi_fallback_on_eth_lost(void);
 
 #ifdef __cplusplus
 }

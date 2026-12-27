@@ -1,1 +1,1 @@
-idf_component_register(SRCS "phase4_main.c" "wifi_provisioning.c" INCLUDE_DIRS ".")
+idf_component_register(SRCS "phase5_main.c" "wifi_provisioning.c" INCLUDE_DIRS ".")

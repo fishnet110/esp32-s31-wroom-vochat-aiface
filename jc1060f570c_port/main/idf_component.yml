@@ -1,6 +1,27 @@
+## IDF Component Manager Manifest File
 dependencies:
   espressif/esp_board_manager: ^0.7.0
   guition/guition_boards: "*"
   espressif/esp_lvgl_adapter: '*'
   lvgl/lvgl: "^9.2.2"
+  # Declared explicitly (not relying solely on esp_board_manager's conditional
+  # dep): phase4 uses esp_codec_dev APIs directly, and the board manager's
+  # `$CONFIG{ESP_BOARD_DEV_AUDIO_CODEC_SUPPORT}` condition mis-evaluates when
+  # the board configdep snapshot is stale, silently dropping codec_dev from the
+  # resolution. Same constraint as the board manager (^2.0.0-beta1 -> 2.0.0-rc2).
+  espressif/esp_codec_dev: ^2.0.0-beta1
+
+  # Phase 4: Xiaozhi conversational link.
+  # Opus encode/decode. Using the plain libopus source component (78/esp-opus,
+  # the Xiaozhi author's package) instead of jason-mao/av_processor: av_processor
+  # pins espressif/esp_codec_dev to ~1.5, which hard-conflicts with
+  # esp_board_manager's ^2.0.0-beta1 requirement (the validated Phase-3 audio
+  # stack). esp-opus has no codec_dev dependency and builds from source for
+  # esp32s31, so the board audio stack stays on codec_dev 2.x.
+  78/esp-opus: ~1.0.5
+  # Chinese UI font (font_puhui_20_4) for the dialogue UI + provisioning page.
+  78/xiaozhi-fonts: ~1.3.2
+  # esp_xiaozhi lives in ../components/esp_xiaozhi (auto-registered by IDF);
+  # its own idf_component.yml pulls esp_websocket_client / cjson / mqtt / mcp-c-sdk.
+
   idf: '>=6.2.0'

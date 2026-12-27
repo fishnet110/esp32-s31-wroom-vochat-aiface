@@ -15,6 +15,11 @@ CONFIG_SPIRAM_SPEED_200M=y
 # 与 34MHz RGB DMA 争抢带宽导致 LCD underrun 与音频爆音; 指令走 Flash, PSRAM 全留帧缓冲
 CONFIG_SPIRAM_XIP_FROM_PSRAM=n
 
+# Phase 4: WiFi/lwIP 内存优先放 PSRAM. RGB 屏 3 帧缓冲 + LVGL 绘制缓冲占用大量内部 RAM,
+# 若 WiFi TX 缓冲仍从内部堆分配, WebSocket 握手包会因分配失败 (ESP_ERR_INVALID_ARG) 发不出去.
+# 开启后握手立即成功. (配合 phase4_main.c 中 disp_cfg.profile.buffer_height=20 进一步省内部 RAM)
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
 # LVGL fonts used by Phase 1 UI
 CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
@@ -23,3 +28,18 @@ CONFIG_LV_FONT_MONTSERRAT_28=y
 CONFIG_ESP_TASK_WDT_EN=n
 CONFIG_ESP_TASK_WDT_INIT=n
 CONFIG_ESP_TASK_WDT=n
+
+# Phase 4: esp_xiaozhi (OTA/info HTTP + WebSocket transport) reference
+# esp_crt_bundle_attach unconditionally; the symbol only exists when the
+# certificate bundle is compiled in. Also needed for wss:// / https:// servers.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+
+# Phase 4: emoji display. 78/xiaozhi-fonts font_emoji_32/64_init() call
+# lv_imgfont_create(), whose declaration is guarded by LV_USE_IMGFONT
+# (Kconfig LV_USE_IMGFONT, default n). Without it the font component
+# fails to compile (implicit declaration) and the UI loses emoji faces.
+CONFIG_LV_USE_IMGFONT=y
+# 78/xiaozhi-fonts font_puhui_30_4 (compiled unconditionally by the component)
+# needs large glyph offsets; without it the 30px font fails with
+# "-Werror=overflow" on bitmap_index and a LV_FONT_FMT_TXT_LARGE #error.
+CONFIG_LV_FONT_FMT_TXT_LARGE=y

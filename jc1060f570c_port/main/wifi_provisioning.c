@@ -58,6 +58,9 @@ static char s_saved_ssid[33] = {0};
 /* Phase 5: 以太网优先策略开关。以太网拿到 IP 时置 false, DISCONNECTED 事件
  * 不再自动重连 (避免双链路抢默认路由); 以太网掉线时恢复 true 并回退重连。 */
 static volatile bool s_wifi_auto_reconnect = true;
+static volatile bool s_wifi_fallback_busy = false;
+
+static void wifi_fallback_task(void *arg);
 
 void wifi_set_auto_reconnect(bool enabled)
 {
@@ -71,9 +74,17 @@ void wifi_fallback_on_eth_lost(void)
     if (s_wifi_inited) {
         ESP_LOGI(TAG, "ETH lost -> WiFi fallback reconnect");
         esp_wifi_connect();
+    } else if (!s_wifi_fallback_busy) {
+        /* 开机时以太网先拿到 IP -> Wi-Fi 从未初始化 (也没连过)。
+         * 这里不能在事件循环里阻塞 15s, 起后台任务走正常 STA 连接流程。 */
+        s_wifi_fallback_busy = true;
+        ESP_LOGI(TAG, "ETH lost, WiFi not initialized -> starting fallback task");
+        if (xTaskCreate(wifi_fallback_task, "wifi_fb", 6144, NULL, 4, NULL) != pdPASS) {
+            s_wifi_fallback_busy = false;
+            ESP_LOGE(TAG, "WiFi fallback task create failed");
+        }
     } else {
-        ESP_LOGW(TAG, "ETH lost but WiFi was never initialized (no creds?) - "
-                 "reboot with a WiFi AP available to provision");
+        ESP_LOGI(TAG, "ETH lost, WiFi fallback already in progress");
     }
 }
 
@@ -167,6 +178,22 @@ esp_err_t wifi_sta_connect_from_nvs(int timeout_ms)
     }
     ESP_LOGW(TAG, "WiFi connect failed/timeout after %d ms", timeout_ms);
     return ESP_FAIL;
+}
+
+/* 以太网掉线后的 Wi-Fi 回退 (后台任务上下文): 用 NVS 里的凭据连 STA。
+ * 失败不强求配网 (ETH 可能只是网线松了), 后台自动重连保持开启。 */
+static void wifi_fallback_task(void *arg)
+{
+    (void)arg;
+    esp_err_t r = wifi_sta_connect_from_nvs(15000);
+    if (r == ESP_OK) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_LOGI(TAG, "WiFi fallback connected");
+    } else {
+        ESP_LOGW(TAG, "WiFi fallback failed (no creds or AP unreachable)");
+    }
+    s_wifi_fallback_busy = false;
+    vTaskDelete(NULL);
 }
 
 /* ---- HTTP config page ---- */

@@ -215,12 +215,16 @@ static void p4_msg_push(uint8_t role, const char *text)
 typedef struct {
     uint8_t slot;
     uint16_t len;
+    uint32_t gen;   /* 打断代号: 与 s_tts_gen 不一致的排队项作废 */
 } p4_tts_item_t;
 
 static uint8_t s_tts_slots[TTS_SLOTS][TTS_SLOT_BYTES];
-static volatile uint32_t s_tts_len[TTS_SLOTS];
-static volatile uint8_t s_tts_busy[TTS_SLOTS];
+static uint32_t s_tts_len[TTS_SLOTS];
+static uint8_t s_tts_busy[TTS_SLOTS];
 static QueueHandle_t s_tts_q = NULL;
+static SemaphoreHandle_t s_tts_mux = NULL; /* 保护槽分配/释放/打断清理 */
+static volatile int8_t s_tts_active = -1;  /* 正在解码播放的槽 (打断时不清理) */
+static volatile uint32_t s_tts_gen = 0;    /* 打断代号, 每次 flush +1 */
 static volatile uint32_t s_tts_dropped = 0;
 
 /* ============ opus 编解码 ============ */
@@ -252,7 +256,8 @@ static int s_afe_buf_samples = 0;
 static void p5_sntp_start(void);  /* 前向声明: IP 事件处理器 (下文) 会调用 */
 
 /* ============ 网络状态桥 ============ */
-static volatile uint8_t s_ip_valid = 0;
+static volatile uint8_t s_ip_valid = 0;    /* 当前有可用 IP (用于界面显示) */
+static volatile uint8_t s_wifi_got_ip = 0; /* Wi-Fi 链路在线 (与以太网区分) */
 static char s_ip_str[20] = {0};
 static volatile uint32_t s_ip_seq = 0;
 static char s_server_desc[96] = "默认OTA";
@@ -266,6 +271,7 @@ static void p4_audio_task(void *arg)
     static int16_t mono_acc[OPUS_FRAME_SAMPLES];               /* 60ms 单声道累积 */
     static uint8_t opus_buf[4000];
     uint32_t acc_len = 0;
+    int afe_len = 0;   /* AFE 暂存累积样本数 (跨 10ms 块, 必须保持) */
     int send_fails = 0;
     uint32_t last_hb = 0;
 
@@ -288,10 +294,11 @@ static void p4_audio_task(void *arg)
         }
 
         /* Phase 5 唤醒词: 不论说话态都喂 AFE (WakeNet9 需持续运行才能检测唤醒词)。
-         * feed 按 AFE 帧长 (get_feed_chunksize, 典型 512 样本=32ms) 整帧提交。 */
+         * feed 每次必须恰好 get_feed_chunksize() 样本 (典型 512=32ms), 而采集块
+         * 只有 160 样本: afe_len 必须跨 10ms 块累积 (不能在块内清零, 否则永远
+         * 凑不满一帧, AFE 收不到音频 -> 唤醒词永远不触发)。 */
         if (s_afe && s_afe_iface && s_afe_buf) {
-            int afe_len = 0;
-            for (int i = 0; i < AUDIO_CHUNK_FRAMES; i++) {
+            for (int i = 0; i < AUDIO_CHUNK_FRAMES && afe_len < s_afe_buf_samples; i++) {
                 s_afe_buf[afe_len++] = mono_tmp[i];
             }
             while (afe_len >= s_afe_feed_size) {
@@ -355,8 +362,19 @@ static void p4_tts_task(void *arg)
         if (xQueueReceive(s_tts_q, &item, portMAX_DELAY) != pdTRUE) {
             continue;
         }
+        if (!s_tts_mux || xSemaphoreTake(s_tts_mux, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
         uint8_t slot = item.slot;
+        /* 已被"打断"作废 (gen 变化) 或槽已释放: 丢弃, 不碰 busy */
+        if (item.gen != s_tts_gen || slot >= TTS_SLOTS || !s_tts_busy[slot]) {
+            xSemaphoreGive(s_tts_mux);
+            continue;
+        }
         uint32_t len = s_tts_len[slot];
+        s_tts_active = (int8_t)slot;   /* 标记使用中: 打断清理时跳过它 */
+        xSemaphoreGive(s_tts_mux);
+
         int n = opus_decode(s_opus_dec, s_tts_slots[slot], (opus_int32)len,
                             pcm, (int)(sizeof(pcm) / sizeof(pcm[0])), 0);
         if (n <= 0) {
@@ -376,7 +394,12 @@ static void p4_tts_task(void *arg)
                 ESP_LOGW(TAG, "tts write failed: %d", wret);
             }
         }
-        s_tts_busy[slot] = 0;   /* 释放槽 */
+        /* 释放槽 (打断清理跳过 active 槽, 所以只有这里能释放它) */
+        if (xSemaphoreTake(s_tts_mux, portMAX_DELAY) == pdTRUE) {
+            s_tts_busy[slot] = 0;
+            s_tts_active = -1;
+            xSemaphoreGive(s_tts_mux);
+        }
     }
 }
 
@@ -388,19 +411,28 @@ static void p4_chat_audio_cb(const uint8_t *data, int len, void *ctx)
         s_tts_dropped++;
         return;
     }
+    if (!s_tts_mux || xSemaphoreTake(s_tts_mux, pdMS_TO_TICKS(5)) != pdTRUE) {
+        s_tts_dropped++;
+        return;
+    }
+    uint32_t gen = s_tts_gen;
     for (int i = 0; i < TTS_SLOTS; i++) {
         if (!s_tts_busy[i]) {
             memcpy(s_tts_slots[i], data, (size_t)len);
             s_tts_len[i] = (uint32_t)len;
             s_tts_busy[i] = 1;
-            p4_tts_item_t item = { .slot = (uint8_t)i, .len = (uint16_t)len };
+            p4_tts_item_t item = {
+                .slot = (uint8_t)i, .len = (uint16_t)len, .gen = gen,
+            };
             if (xQueueSend(s_tts_q, &item, 0) != pdTRUE) {
                 s_tts_busy[i] = 0;
                 s_tts_dropped++;
             }
+            xSemaphoreGive(s_tts_mux);
             return;
         }
     }
+    xSemaphoreGive(s_tts_mux);
     s_tts_dropped++;   /* 队列满: 丢弃 (TTS 丢包只损失半句, 不会崩溃) */
     if (s_tts_dropped % 50 == 1) {
         ESP_LOGW(TAG, "tts slots full, dropped=%lu", (unsigned long)s_tts_dropped);
@@ -518,6 +550,7 @@ static void p4_ip_event_handler(void *arg, esp_event_base_t base,
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&e->ip_info.ip));
         s_ip_valid = 1;
+        s_wifi_got_ip = 1;
         s_ip_seq++;
         ESP_LOGI(TAG, "WiFi IP acquired: %s", s_ip_str);
         p5_sntp_start();
@@ -527,6 +560,13 @@ static void p4_ip_event_handler(void *arg, esp_event_base_t base,
             wifi_set_auto_reconnect(false);
             esp_wifi_disconnect();
         }
+    } else if (id == IP_EVENT_STA_LOST_IP) {
+        s_wifi_got_ip = 0;
+        if (!s_eth_got_ip) {   /* 没有以太网兜底: 界面清空 IP */
+            s_ip_valid = 0;
+            s_ip_seq++;
+        }
+        ESP_LOGW(TAG, "WiFi IP lost");
     }
 }
 
@@ -866,7 +906,13 @@ static void p4_talk_btn_cb(lv_event_t *e)
             ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_STOP_LISTENING);
         /* 丢掉本地还没播的 TTS 包, 让"打断"立即生效 (最多只留当前正在写的一帧) */
         xQueueReset(s_tts_q);
-        for (int i = 0; i < TTS_SLOTS; i++) s_tts_busy[i] = 0;
+        if (s_tts_mux && xSemaphoreTake(s_tts_mux, portMAX_DELAY) == pdTRUE) {
+            s_tts_gen++;   /* 作废在途/排队项 (gen 不匹配会被 tts 任务丢弃) */
+            for (int i = 0; i < TTS_SLOTS; i++) {
+                if (i != s_tts_active) s_tts_busy[i] = 0;   /* 保留正在解码的槽 */
+            }
+            xSemaphoreGive(s_tts_mux);
+        }
         ESP_LOGI(TAG, "abort speaking requested (+local tts flush)");
         break;
     default:
@@ -1048,10 +1094,15 @@ static esp_err_t audio_init(void)
         return ESP_FAIL;
     }
 
-    /* 5) TTS 槽队列 + 两个音频任务 */
+    /* 5) TTS 槽队列 + 互斥锁 + 两个音频任务 */
     s_tts_q = xQueueCreate(TTS_SLOTS, sizeof(p4_tts_item_t));
     if (!s_tts_q) {
         ESP_LOGE(TAG, "tts queue create failed");
+        return ESP_ERR_NO_MEM;
+    }
+    s_tts_mux = xSemaphoreCreateMutex();
+    if (!s_tts_mux) {
+        ESP_LOGE(TAG, "tts mux create failed");
         return ESP_ERR_NO_MEM;
     }
     /* 32KB: 这条任务跑 opus_encode -> silk_Encode -> silk_NSQ_del_dec_c ->
@@ -1198,7 +1249,6 @@ static void p5_sntp_start(void)
 {
     static bool s_sntp_started = false;
     if (s_sntp_started) return;
-    s_sntp_started = true;
     esp_sntp_config_t cfg = {
         .smooth_sync = false,
         .server_from_dhcp = false,
@@ -1213,6 +1263,10 @@ static void p5_sntp_start(void)
     };
     esp_err_t r = esp_netif_sntp_init(&cfg);
     ESP_LOGI(TAG, "sntp init: %s", esp_err_to_name(r));
+    /* 只有成功 (或已初始化) 才置位; 瞬时失败时下一个 IP 事件可重试 */
+    if (r == ESP_OK || r == ESP_ERR_INVALID_STATE) {
+        s_sntp_started = true;
+    }
 }
 
 /* ---- 以太网 (IP101/RMII) ---------------------------------------------
@@ -1236,15 +1290,22 @@ static void p5_eth_event_handler(void *arg, esp_event_base_t base,
     if (id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         s_eth_got_ip = 1;
-        ESP_LOGI(TAG, "ETH IP acquired: " IPSTR, IP2STR(&e->ip_info.ip));
+        snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&e->ip_info.ip));
+        s_ip_valid = 1;
+        s_ip_seq++;
+        ESP_LOGI(TAG, "ETH IP acquired: %s", s_ip_str);
         p5_sntp_start();
-        if (s_ip_valid) {   /* Wi-Fi 已在线 -> 让路 */
+        if (s_wifi_got_ip) {   /* Wi-Fi 已在线 -> 让路 (避免双默认路由) */
             ESP_LOGI(TAG, "ETH preferred: disconnecting WiFi");
             wifi_set_auto_reconnect(false);
             esp_wifi_disconnect();
         }
     } else if (id == IP_EVENT_ETH_LOST_IP) {
         s_eth_got_ip = 0;
+        if (!s_wifi_got_ip) {   /* 没有 Wi-Fi 兜底: 界面清空 IP */
+            s_ip_valid = 0;
+            s_ip_seq++;
+        }
         ESP_LOGW(TAG, "ETH IP lost - falling back to WiFi");
         wifi_fallback_on_eth_lost();
     }
@@ -1378,7 +1439,8 @@ static esp_err_t p5_wakeword_init(void)
         return ESP_ERR_NO_MEM;
     }
     s_afe_iface->print_pipeline(s_afe);
-    if (xTaskCreatePinnedToCore(p5_wake_task, "p5_wake", 4096, NULL, 4, NULL, 0) != pdPASS) {
+    /* 8KB: fetch_with_delay + 唤醒时 p5_on_wake_word -> cJSON + WS 发送, 4KB 偏紧 */
+    if (xTaskCreatePinnedToCore(p5_wake_task, "p5_wake", 8192, NULL, 4, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "p5_wake_task create failed");
         return ESP_ERR_NO_MEM;
     }
@@ -1445,14 +1507,23 @@ static void p5_sd_task(void *arg)
     s_sd_mounted = 1;
     ESP_LOGI(TAG, "TF card mounted at %s", h->mount_point);
 
-    /* 读写冒烟测试: 写 marker -> 读回 -> 报容量 */
+    /* 读写冒烟测试: 写 marker -> 读回校验 -> 报容量 */
     FILE *f = fopen("/sdcard/.phase5_marker", "w");
     if (f) {
         fputs("phase5 boot marker\n", f);
         fclose(f);
+        char rb[32] = {0};
         f = fopen("/sdcard/.phase5_marker", "r");
-        if (f) fclose(f);
-        ESP_LOGI(TAG, "TF card write/read smoke test: OK");
+        if (f) {
+            if (fgets(rb, sizeof(rb), f) && strcmp(rb, "phase5 boot marker\n") == 0) {
+                ESP_LOGI(TAG, "TF card write/read smoke test: OK");
+            } else {
+                ESP_LOGW(TAG, "TF card read-back mismatch: \"%s\"", rb);
+            }
+            fclose(f);
+        } else {
+            ESP_LOGW(TAG, "TF card marker read failed (%s)", strerror(errno));
+        }
     } else {
         ESP_LOGW(TAG, "TF card marker write failed (%s)", strerror(errno));
     }
@@ -1613,8 +1684,12 @@ void app_main(void)
     p5_rtc_init();
     p5_wakeword_init();
 
-    /* Phase 5: TF 卡后台探测挂载 (无卡不阻塞开机); 栈 6K: 挂载+冒烟+USB MSC 启动 */
-    if (xTaskCreate(p5_sd_task, "p5_sd", 6144, NULL, 3, NULL) != pdPASS) {
+    /* Phase 5: BLE 广播 (不依赖网络; 必须早于配网流程启动:
+     * provisioning_enter() 阻塞不返回, 放末尾会导致配网模式下扫不到蓝牙) */
+    p5_ble_init();
+
+    /* Phase 5: TF 卡后台探测挂载 (无卡不阻塞开机); 栈 8K: 挂载+冒烟+USB MSC 启动 */
+    if (xTaskCreate(p5_sd_task, "p5_sd", 8192, NULL, 3, NULL) != pdPASS) {
         ESP_LOGE(TAG, "p5_sd_task create failed");
     }
 
@@ -1675,6 +1750,8 @@ void app_main(void)
         ESP_XIAOZHI_CHAT_EVENTS, ESP_EVENT_ANY_ID, &p4_xiaozhi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &p4_ip_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        IP_EVENT, IP_EVENT_STA_LOST_IP, &p4_ip_event_handler, NULL, NULL));
 
     /* Phase 5: 以太网 (IP101/RMII)。以太网优先, Wi-Fi 回退 */
     ret = p5_eth_init();
@@ -1709,7 +1786,4 @@ void app_main(void)
     if (xTaskCreatePinnedToCore(p4_chat_connect_task, "chat_conn", 12288, NULL, 5, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "chat_connect_task create failed");
     }
-
-    /* Phase 5: BLE 广播 (不依赖网络, 放最后; 失败降级不影响主功能) */
-    p5_ble_init();
 }

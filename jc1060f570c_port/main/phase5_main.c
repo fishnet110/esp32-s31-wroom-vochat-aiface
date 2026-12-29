@@ -87,6 +87,9 @@ static const char *TAG = "PHASE5";
 #define OPUS_BITRATE_BPS        32000
 #define LCD_PCLK_HZ             24000000
 #define LISTEN_TIMEOUT_MS       120000              /* 聆听态 120s 无操作自动停止 */
+/* 唤醒幅度门限: 唤醒词判定阈值调低后, quiet 噪声也会误触; 真实唤醒词峰值
+ * 2200+ / 误触 <600, 取 800 作放行下限 (兼顾轻声唤醒)。 */
+#define WAKE_MIN_PEAK           800
 
 /* 状态机 */
 typedef enum {
@@ -287,6 +290,10 @@ static void p4_audio_task(void *arg)
     int wn_len = 0;    /* WakeNet 暂存累积样本数 (跨 10ms 块, 必须保持) */
     int send_fails = 0;
     uint32_t last_hb = 0;
+    /* 诊断 (唤醒词排查): 每秒打印一次电平/调用计数 */
+    int16_t diag_peak = 0, diag_lpeak = 0, diag_rpeak = 0;
+    uint32_t diag_detect_calls = 0;
+    int diag_max_ret = 0;   /* 本秒内 detect() 最大返回值 (0=始终未命中) */
 
     ESP_LOGI(TAG, "p4_audio_task start (core1): mic -> opus %dHz/%dms/%dbps",
              AUDIO_SAMPLE_RATE, OPUS_FRAME_SAMPLES * 1000 / AUDIO_SAMPLE_RATE, OPUS_BITRATE_BPS);
@@ -301,9 +308,31 @@ static void p4_audio_task(void *arg)
             continue;
         }
 
-        /* 双声道下混单声道: (L+R)/2 —— 唤醒词 AFE 与 opus 上行共用 */
+        /* 双声道 -> 单声道 (唤醒词 WakeNet 与 opus 上行共用)。
+         * 本板 ES8389 ADC 两声道为差分接法 (L=+, R=-): 直接 (L+R)/2 会相互
+         * 抵消 (实测 L/R 峰值 ~7600 时下混后仅 ~960), 唤醒词收不到声音。
+         * 按块比较 (L+R)/2 与 (L-R)/2 的能量, 取能量大者作单声道, 自适应
+         * 共相/差分两种接法, 保证喂给模型的信号幅度完整。 */
+        int64_t e_sum = 0, e_diff = 0;
         for (int i = 0; i < AUDIO_CHUNK_FRAMES; i++) {
-            mono_tmp[i] = (int16_t)(((int32_t)chunk[i * 2] + chunk[i * 2 + 1]) / 2);
+            int32_t l = chunk[i * 2], r = chunk[i * 2 + 1];
+            int32_t s = (l + r) / 2, d = (l - r) / 2;
+            mono_tmp[i] = (int16_t)s;   /* 默认同相; 差分能量更大时下面整体改写 */
+            e_sum += (int64_t)s * s;
+            e_diff += (int64_t)d * d;
+        }
+        if (e_diff > e_sum) {
+            for (int i = 0; i < AUDIO_CHUNK_FRAMES; i++) {
+                mono_tmp[i] = (int16_t)((chunk[i * 2] - chunk[i * 2 + 1]) / 2);
+            }
+        }
+        for (int i = 0; i < AUDIO_CHUNK_FRAMES; i++) {
+            int16_t l = chunk[i * 2], r = chunk[i * 2 + 1];
+            int32_t al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+            if (al > diag_lpeak) diag_lpeak = al;
+            if (ar > diag_rpeak) diag_rpeak = ar;
+            int32_t am = mono_tmp[i] < 0 ? -mono_tmp[i] : mono_tmp[i];
+            if (am > diag_peak) diag_peak = am;
         }
 
         /* Phase 5 唤醒词: 不论说话态都把下混单声道喂 WakeNet (需持续运行才能检测)。
@@ -317,17 +346,41 @@ static void p4_audio_task(void *arg)
             }
             while (wn_len >= s_wn_chunksize) {
                 int widx = (int)s_wn_iface->detect(s_wn_data, s_wn_buf);
+                diag_detect_calls++;
+                if (widx > diag_max_ret) diag_max_ret = widx;
                 int remain = wn_len - s_wn_chunksize;
                 if (remain > 0) {
                     memmove(s_wn_buf, s_wn_buf + s_wn_chunksize,
                             (size_t)remain * sizeof(int16_t));
                 }
                 wn_len = remain;
-                if (widx > 0 && s_wake_task_h) {
-                    s_wake_idx = widx;
-                    xTaskNotifyGive(s_wake_task_h);
+                if (widx > 0) {
+                    /* 幅度门限: 阈值调低后 quiet 噪声也会误触 (实测误触 peak<600,
+                     * 真实唤醒词 peak 2200+), 这里要求当前峰值达标才放行。 */
+                    if (diag_peak >= WAKE_MIN_PEAK) {
+                        ESP_LOGI(TAG, "WAKENET hit idx=%d (peak=%d)", widx, diag_peak);
+                        if (s_wake_task_h) {
+                            s_wake_idx = widx;
+                            xTaskNotifyGive(s_wake_task_h);
+                        }
+                    } else {
+                        ESP_LOGD(TAG, "WAKENET idx=%d ignored (peak=%d < %d)",
+                                 widx, diag_peak, WAKE_MIN_PEAK);
+                    }
                 }
             }
+        }
+
+        /* 诊断: 每秒打印电平与 detect 调用数 (调试用, 默认 LOGD 不刷屏) */
+        uint32_t now_hb = pdTICKS_TO_MS(xTaskGetTickCount());
+        if (now_hb - last_hb >= 1000) {
+            ESP_LOGD(TAG, "mic diag: peak=%d L=%d R=%d, detect=%u/s maxret=%d, talk=%d ch=%d state=%d",
+                     diag_peak, diag_lpeak, diag_rpeak,
+                     (unsigned)diag_detect_calls, diag_max_ret, s_talk, s_channel_open, s_state);
+            diag_peak = 0; diag_lpeak = 0; diag_rpeak = 0;
+            diag_detect_calls = 0;
+            diag_max_ret = 0;
+            last_hb = now_hb;
         }
 
         if (!s_talk || !s_channel_open || s_chat == 0) {
@@ -1471,6 +1524,17 @@ static esp_err_t p5_wakeword_init(void)
     int rate = s_wn_iface->get_samp_rate ? s_wn_iface->get_samp_rate(s_wn_data) : 0;
     ESP_LOGI(TAG, "WakeNet: model=%s chunksize=%d ch=%d rate=%d",
              wn_name, s_wn_chunksize, ch, rate);
+    /* 灵敏度: 独立 WakeNet 不经 AFE 自动增益归一化, 默认阈值 (~0.63) 对原始
+     * 输入偏保守, 调低以提高唤醒命中率 (误触略升, 稳定后可上调)。 */
+    if (s_wn_iface->set_det_threshold) {
+        int wn_num = s_wn_iface->get_word_num ? s_wn_iface->get_word_num(s_wn_data) : 1;
+        for (int w = 1; w <= (wn_num > 0 ? wn_num : 1); w++) {
+            int ok = s_wn_iface->set_det_threshold(s_wn_data, 0.45f, w);
+            float th = s_wn_iface->get_det_threshold
+                           ? s_wn_iface->get_det_threshold(s_wn_data, w) : 0.0f;
+            ESP_LOGI(TAG, "WakeNet word#%d threshold -> %.3f (set=%d)", w, th, ok);
+        }
+    }
     if (s_wn_chunksize <= 0) {
         ESP_LOGE(TAG, "invalid WakeNet chunksize %d", s_wn_chunksize);
         return ESP_FAIL;

@@ -25,7 +25,9 @@ esp_err_t rx8025_read_registers(rx8025_handle_t handle, uint8_t reg, uint8_t *da
     ESP_RETURN_ON_FALSE(handle != NULL && data != NULL && length > 0 && length <= RX8025_MAX_TRANSFER,
                         ESP_ERR_INVALID_ARG, "RX8025", "invalid read arguments");
 
-    const uint8_t command = (uint8_t)(reg << 4U);
+    /* RX8025/RX8035 命令字节: 低 4 位 = 寄存器地址 (高位 0), 读写方向由 I2C R/W 位决定.
+     * 实测本板芯片 (0x32): cmd=0x0E/0x0F 才能读写 CTRL1/CTRL2, 移位到高 4 位会被 NACK. */
+    const uint8_t command = (uint8_t)(reg & 0x0fU);
     esp_err_t ret = i2c_master_transmit_receive(handle->i2c_device, &command, 1, data, length, handle->timeout_ms);
     esp_rom_delay_us(RX8025_STOP_TO_START_DELAY_US);
     return ret;
@@ -37,7 +39,7 @@ esp_err_t rx8025_write_registers(rx8025_handle_t handle, uint8_t reg, const uint
                         ESP_ERR_INVALID_ARG, "RX8025", "invalid write arguments");
 
     uint8_t transaction[1U + RX8025_MAX_TRANSFER];
-    transaction[0] = (uint8_t)(reg << 4U);
+    transaction[0] = (uint8_t)(reg & 0x0fU);   /* 命令字节: 低 4 位寄存器地址 */
     memcpy(&transaction[1], data, length);
     esp_err_t ret = i2c_master_transmit(handle->i2c_device, transaction, length + 1U, handle->timeout_ms);
     esp_rom_delay_us(RX8025_STOP_TO_START_DELAY_US);

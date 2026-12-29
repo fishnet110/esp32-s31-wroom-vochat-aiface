@@ -10,16 +10,17 @@
  *          开机以太网先拿到 IP 则跳过 Wi-Fi 连接与配网。
  *       3) SNTP 时间同步 (esp_netif_sntp, 首个 IP 事件后启动)。
  *       4) 离线唤醒词 (esp-sr WakeNet9 "你好小智", 模型在 flash model 分区):
- *          音频任务持续下混喂 AFE (不依赖说话态), 独立 p5_wake_task 取结果;
+ *          独立 WakeNet 接口 (不经 AFE 框架, 省 ~52KB 内部 RAM): 音频任务
+ *          持续下混喂 detect() (不依赖说话态), 命中后任务通知 p5_wake_task;
  *          唤醒后走与手动按钮相同路径 (只发 start_listening, 不发唤醒词,
  *          避免服务器 greeting TTS 打断聆听 —— Phase 4 的修复同样适用)。
  *       5) 蓝牙 BLE (NimBLE host): 开机广播 "Xiaozhi-AI" (完整本地名),
  *          断连/连接失败自动恢复广播; 当前仅广播, 无 GATT 服务 (预留扩展)。
  *
  * 线程模型 (沿用 Phase 3 原则: 音频任务绝不调 LVGL):
- *   - p4_audio_task (core1): 采集+下混+喂AFE+opus编码+上行, 只写 volatile/调 chat API
+ *   - p4_audio_task (core1): 采集+下混+WakeNet detect+opus编码+上行, 只写 volatile/调 chat API
  *   - p4_tts_task   (core0): TTS 槽队列 -> 解码+播放
- *   - p5_wake_task  (core0): AFE fetch -> 唤醒事件 -> 触发聆听
+ *   - p5_wake_task  (core0): 等唤醒通知 -> p5_on_wake_word -> 触发聆听
  *   - p4_chat_connect_task (core0, 一次性): 解析服务器配置 -> get_info -> init -> start
  *   - chat 事件/ESP 事件回调: 只写无锁桥 (消息环/emoji/状态), 不碰 LVGL
  *   - LVGL timer (100ms): 轮询无锁桥, 渲染 emoji/状态/消息气泡
@@ -31,6 +32,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/idf_additions.h"   /* xTaskCreatePinnedToCoreWithCaps (PSRAM 任务栈) */
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_event.h"
@@ -55,9 +57,12 @@
 #include "ethernet_init.h"     /* ethernet_init_all() (IP101/RMII, Kconfig 引脚) */
 #include "esp_eth_netif_glue.h" /* esp_eth_new_netif_glue() */
 #include "esp_netif_sntp.h"    /* esp_netif_sntp_init + sync 回调 */
-#include "esp_afe_sr_iface.h"  /* AFE 接口 + afe_config_t (链含 model_path.h) */
-#include "esp_afe_sr_models.h" /* esp_afe_handle_from_config() */
+/* 独立 WakeNet 接口 (不经 AFE 框架, 省内部 RAM; 见 p5_wakeword_init 注释) */
+#include "esp_wn_iface.h"      /* esp_wn_iface_t: create/get_samp_chunksize/detect */
+#include "esp_wn_models.h"     /* esp_wn_handle_from_name() + ESP_WN_PREFIX */
+#include "model_path.h"        /* esp_srmodel_init / srmodel_list_t */
 /* Phase 5: 蓝牙 BLE (NimBLE host + ESP32-S31 BLE 控制器) */
+#include "esp_bt.h"                      /* esp_bt_controller_* (分步初始化诊断) */
 #include "nimble/nimble_port.h"          /* nimble_port_init/run/deinit */
 #include "nimble/nimble_port_freertos.h" /* nimble_port_freertos_init() */
 #include "host/ble_hs.h"                 /* ble_hs_cfg / ble_hs_adv_* */
@@ -218,7 +223,8 @@ typedef struct {
     uint32_t gen;   /* 打断代号: 与 s_tts_gen 不一致的排队项作废 */
 } p4_tts_item_t;
 
-static uint8_t s_tts_slots[TTS_SLOTS][TTS_SLOT_BYTES];
+/* 槽数据放 PSRAM (22.4KB), 内部 RAM 留给 WiFi/ETH/AFE */
+static uint8_t (*s_tts_slots)[TTS_SLOT_BYTES] = NULL;   /* [TTS_SLOTS][TTS_SLOT_BYTES] 动态 PSRAM */
 static uint32_t s_tts_len[TTS_SLOTS];
 static uint8_t s_tts_busy[TTS_SLOTS];
 static QueueHandle_t s_tts_q = NULL;
@@ -245,13 +251,20 @@ static volatile uint8_t s_eth_got_ip = 0;  /* 以太网已拿到 IP (优先链�
 /* ============ Phase 5: TF 卡 (SDMMC 4-bit) ============ */
 static volatile uint8_t s_sd_mounted = 0;   /* 挂载成功标志 (VFS 路径 /sdcard) */
 
-/* ============ Phase 5: 离线唤醒词 (WakeNet9 "你好小智") ============ */
-static esp_afe_sr_data_t *s_afe = NULL;
-static const esp_afe_sr_iface_t *s_afe_iface = NULL;
-static afe_config_t *s_afe_cfg = NULL;     /* 保活: wakenet_model_name 指向 models 内字符串 */
-static int s_afe_feed_size = 0;            /* AFE 每帧采样数 (单声道 16kHz) */
-static int16_t *s_afe_buf = NULL;          /* 喂数暂存缓冲 (PSRAM) */
-static int s_afe_buf_samples = 0;
+/* ============ Phase 5: 离线唤醒词 (WakeNet9 "你好小智") ============
+ * 独立 WakeNet 接口 (model->create/detect), 不创建完整 AFE 框架:
+ * AFE 的 create 会额外吃掉 ~67KB 内部 RAM (任务/环形缓冲/前处理),
+ * 而 BLE+WiFi 共存时 esp_wifi_init 峰值需 ~52KB 内部 RAM, 装不下.
+ * 我们只用唤醒检测, 所以主采集任务下混后直接 detect(), 命中后通过
+ * 任务通知交给 p5_wake_task 处理 (p5_on_wake_word 可能发 WS, 不阻塞采集). */
+static const esp_wn_iface_t *s_wn_iface = NULL;
+static model_iface_data_t *s_wn_data = NULL;
+static srmodel_list_t *s_wn_models = NULL;  /* 保活: 模型名在 mmap 区 */
+static int s_wn_chunksize = 0;              /* detect 每帧采样数 (16kHz 单声道) */
+static int16_t *s_wn_buf = NULL;            /* 跨 10ms 块累积缓冲 (PSRAM) */
+static int s_wn_buf_samples = 0;
+static TaskHandle_t s_wake_task_h = NULL;   /* p5_wake_task 句柄 (任务通知用) */
+static volatile int s_wake_idx = 0;         /* 待处理唤醒词索引 (1-based) */
 
 static void p5_sntp_start(void);  /* 前向声明: IP 事件处理器 (下文) 会调用 */
 
@@ -271,7 +284,7 @@ static void p4_audio_task(void *arg)
     static int16_t mono_acc[OPUS_FRAME_SAMPLES];               /* 60ms 单声道累积 */
     static uint8_t opus_buf[4000];
     uint32_t acc_len = 0;
-    int afe_len = 0;   /* AFE 暂存累积样本数 (跨 10ms 块, 必须保持) */
+    int wn_len = 0;    /* WakeNet 暂存累积样本数 (跨 10ms 块, 必须保持) */
     int send_fails = 0;
     uint32_t last_hb = 0;
 
@@ -293,22 +306,27 @@ static void p4_audio_task(void *arg)
             mono_tmp[i] = (int16_t)(((int32_t)chunk[i * 2] + chunk[i * 2 + 1]) / 2);
         }
 
-        /* Phase 5 唤醒词: 不论说话态都喂 AFE (WakeNet9 需持续运行才能检测唤醒词)。
-         * feed 每次必须恰好 get_feed_chunksize() 样本 (典型 512=32ms), 而采集块
-         * 只有 160 样本: afe_len 必须跨 10ms 块累积 (不能在块内清零, 否则永远
-         * 凑不满一帧, AFE 收不到音频 -> 唤醒词永远不触发)。 */
-        if (s_afe && s_afe_iface && s_afe_buf) {
-            for (int i = 0; i < AUDIO_CHUNK_FRAMES && afe_len < s_afe_buf_samples; i++) {
-                s_afe_buf[afe_len++] = mono_tmp[i];
+        /* Phase 5 唤醒词: 不论说话态都把下混单声道喂 WakeNet (需持续运行才能检测)。
+         * detect 每次必须恰好 get_samp_chunksize() 样本 (典型 512=32ms), 而采集块
+         * 只有 160 样本: wn_len 必须跨 10ms 块累积 (不能在块内清零, 否则永远
+         * 凑不满一帧, 模型收不到音频 -> 唤醒词永远不触发)。返回 >0 即唤醒词索引
+         * (1-based), 0 未检测; 命中后通知 p5_wake_task 处理, 不阻塞采集。 */
+        if (s_wn_iface && s_wn_data && s_wn_buf) {
+            for (int i = 0; i < AUDIO_CHUNK_FRAMES && wn_len < s_wn_buf_samples; i++) {
+                s_wn_buf[wn_len++] = mono_tmp[i];
             }
-            while (afe_len >= s_afe_feed_size) {
-                s_afe_iface->feed(s_afe, s_afe_buf);
-                int remain = afe_len - s_afe_feed_size;
+            while (wn_len >= s_wn_chunksize) {
+                int widx = (int)s_wn_iface->detect(s_wn_data, s_wn_buf);
+                int remain = wn_len - s_wn_chunksize;
                 if (remain > 0) {
-                    memmove(s_afe_buf, s_afe_buf + s_afe_feed_size,
+                    memmove(s_wn_buf, s_wn_buf + s_wn_chunksize,
                             (size_t)remain * sizeof(int16_t));
                 }
-                afe_len = remain;
+                wn_len = remain;
+                if (widx > 0 && s_wake_task_h) {
+                    s_wake_idx = widx;
+                    xTaskNotifyGive(s_wake_task_h);
+                }
             }
         }
 
@@ -1017,6 +1035,16 @@ static void create_chat_ui(void)
     ESP_LOGI(TAG, "chat UI ready");
 }
 
+/* PSRAM 任务栈创建: 内部 RAM 紧张, 大栈任务把栈放 PSRAM
+ * (CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y) */
+static BaseType_t p5_task_create_psram(TaskFunction_t fn, const char *name, uint32_t stack,
+                                       void *arg, UBaseType_t prio,
+                                       TaskHandle_t *out, BaseType_t core)
+{
+    return xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, out, core,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
 /* ============ 音频初始化 (codec + opus + 任务) ============ */
 static esp_err_t audio_init(void)
 {
@@ -1095,6 +1123,11 @@ static esp_err_t audio_init(void)
     }
 
     /* 5) TTS 槽队列 + 互斥锁 + 两个音频任务 */
+    s_tts_slots = heap_caps_malloc((size_t)TTS_SLOTS * TTS_SLOT_BYTES, MALLOC_CAP_SPIRAM);
+    if (!s_tts_slots) {
+        ESP_LOGE(TAG, "tts slots (PSRAM) alloc failed");
+        return ESP_ERR_NO_MEM;
+    }
     s_tts_q = xQueueCreate(TTS_SLOTS, sizeof(p4_tts_item_t));
     if (!s_tts_q) {
         ESP_LOGE(TAG, "tts queue create failed");
@@ -1112,11 +1145,11 @@ static esp_err_t audio_init(void)
      * (表现为 display_manager_flush_cb_v9 读 node->bridge 野值崩溃),
      * 用硬件 watchpoint 定位后提到 32KB (实测峰值 ~27KB, 余量 ~5KB)。
      * p4_tts 解码链峰值 ~7KB, 给 10KB 留余量。 */
-    if (xTaskCreatePinnedToCore(p4_audio_task, "p4_audio", 32768, NULL, 6, NULL, 1) != pdPASS) {
+    if (p5_task_create_psram(p4_audio_task, "p4_audio", 32768, NULL, 6, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "p4_audio_task create failed");
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreatePinnedToCore(p4_tts_task, "p4_tts", 10240, NULL, 5, NULL, 0) != pdPASS) {
+    if (p5_task_create_psram(p4_tts_task, "p4_tts", 10240, NULL, 5, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "p4_tts_task create failed");
         return ESP_ERR_NO_MEM;
     }
@@ -1132,7 +1165,18 @@ static esp_err_t lvgl_adapter_init(void)
     cfg.task_core_id = 1;
     cfg.tick_period_ms = 5;
     cfg.task_max_delay_ms = 500;
+    cfg.stack_in_psram = true;   /* 6KB LVGL 任务栈放 PSRAM (SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y), 省内部 RAM */
     return esp_lv_adapter_init(&cfg);
+}
+
+/* 诊断: 打印内部 RAM / PSRAM 余量 */
+static void p5_log_heap(const char *stage)
+{
+    ESP_LOGI(TAG, "heap[%s]: int free=%u largest=%u, psram free=%u",
+             stage,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
 #if CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_RGB_SUPPORT
@@ -1177,7 +1221,7 @@ static esp_err_t p5_rtc_init(void)
     rx8025_config_t cfg = {
         .bus_handle = bus,
         .device_address = 0x32,
-        .scl_speed_hz = RX8025_DEFAULT_SCL_SPEED_HZ,
+        .scl_speed_hz = RX8025_DEFAULT_SCL_SPEED_HZ,   /* 400kHz (本板实测可用) */
         .timeout_ms = RX8025_DEFAULT_TIMEOUT_MS,
         .model = RX8025_MODEL_RX8025,
     };
@@ -1379,13 +1423,11 @@ static void p5_on_wake_word(int word_index)
 static void p5_wake_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "p5_wake_task start: WakeNet9 offline wake word");
+    ESP_LOGI(TAG, "p5_wake_task start: WakeNet9 offline wake word (standalone API)");
     while (1) {
-        afe_fetch_result_t *res =
-            s_afe_iface->fetch_with_delay(s_afe, pdMS_TO_TICKS(100));
-        if (res && res->wakeup_state == WAKENET_DETECTED) {
-            p5_on_wake_word(res->wake_word_index);
-        }
+        /* 音频任务 detect() 命中后通知 (索引 1-based); 不轮询不占 CPU */
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        p5_on_wake_word(s_wake_idx);
     }
 }
 
@@ -1396,56 +1438,59 @@ static esp_err_t p5_wakeword_init(void)
         ESP_LOGW(TAG, "srmodel partition empty/unreadable - wake word disabled");
         return ESP_ERR_NOT_FOUND;
     }
+    s_wn_models = models;
     ESP_LOGI(TAG, "srmodel loaded: %d model(s)", models->num);
+    const char *wn_name = NULL;
     for (int i = 0; i < models->num; i++) {
-        ESP_LOGI(TAG, "  model[%d]: %s", i, models->model_name[i] ? models->model_name[i] : "?");
+        const char *nm = models->model_name[i];
+        ESP_LOGI(TAG, "  model[%d]: %s", i, nm ? nm : "?");
+        if (!wn_name && nm && strncmp(nm, ESP_WN_PREFIX, strlen(ESP_WN_PREFIX)) == 0) {
+            wn_name = nm;
+        }
+    }
+    p5_log_heap("after-srmodel");
+    if (!wn_name) {
+        ESP_LOGW(TAG, "no wake word model in srmodel partition - wake word disabled");
+        return ESP_ERR_NOT_FOUND;
     }
 
-    afe_config_t *cfg = afe_config_init("M", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
-    if (!cfg) {
-        ESP_LOGE(TAG, "afe_config_init failed");
-        return ESP_ERR_NO_MEM;
-    }
-    /* 只保留 WakeNet: 关掉 SE/NS/VAD/AGC/AEC, 省内部 RAM 与 CPU */
-    cfg->se_init = false;
-    cfg->ns_init = false;
-    cfg->vad_init = false;
-    cfg->agc_init = false;
-    cfg->aec_init = false;
-    cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
-    s_afe_cfg = cfg;   /* 保活: wakenet_model_name 指向 models 内字符串 */
-
-    s_afe_iface = esp_afe_handle_from_config(cfg);
-    if (!s_afe_iface) {
-        ESP_LOGE(TAG, "esp_afe_handle_from_config failed");
+    s_wn_iface = esp_wn_handle_from_name(wn_name);
+    if (!s_wn_iface) {
+        ESP_LOGE(TAG, "esp_wn_handle_from_name(%s) failed", wn_name);
         return ESP_FAIL;
     }
-    s_afe = s_afe_iface->create_from_config(cfg);
-    if (!s_afe) {
-        ESP_LOGE(TAG, "AFE create failed");
+    p5_log_heap("pre-wn-create");
+    s_wn_data = s_wn_iface->create(wn_name, DET_MODE_90);
+    if (!s_wn_data) {
+        ESP_LOGE(TAG, "WakeNet create(%s) failed", wn_name);
         return ESP_ERR_NO_MEM;
     }
-    s_afe_feed_size = s_afe_iface->get_feed_chunksize(s_afe);
-    if (s_afe_feed_size <= 0) {
-        ESP_LOGE(TAG, "invalid AFE feed chunksize %d", s_afe_feed_size);
+    p5_log_heap("post-wn-create");
+    s_wn_chunksize = s_wn_iface->get_samp_chunksize(s_wn_data);
+    int ch = s_wn_iface->get_channel_num ? s_wn_iface->get_channel_num(s_wn_data) : 1;
+    int rate = s_wn_iface->get_samp_rate ? s_wn_iface->get_samp_rate(s_wn_data) : 0;
+    ESP_LOGI(TAG, "WakeNet: model=%s chunksize=%d ch=%d rate=%d",
+             wn_name, s_wn_chunksize, ch, rate);
+    if (s_wn_chunksize <= 0) {
+        ESP_LOGE(TAG, "invalid WakeNet chunksize %d", s_wn_chunksize);
         return ESP_FAIL;
     }
-    /* 暂存缓冲: 一帧 + 一块余量, 走 PSRAM */
-    s_afe_buf_samples = s_afe_feed_size + AUDIO_CHUNK_FRAMES;
-    s_afe_buf = heap_caps_malloc((size_t)s_afe_buf_samples * sizeof(int16_t),
-                                 MALLOC_CAP_SPIRAM);
-    if (!s_afe_buf) {
-        ESP_LOGE(TAG, "AFE staging buffer alloc failed");
+    /* 累积缓冲: 一帧 + 一块余量, 走 PSRAM (任务侧 memmove 用) */
+    s_wn_buf_samples = s_wn_chunksize + AUDIO_CHUNK_FRAMES;
+    s_wn_buf = heap_caps_malloc((size_t)s_wn_buf_samples * sizeof(int16_t),
+                                MALLOC_CAP_SPIRAM);
+    if (!s_wn_buf) {
+        ESP_LOGE(TAG, "WakeNet staging buffer alloc failed");
         return ESP_ERR_NO_MEM;
     }
-    s_afe_iface->print_pipeline(s_afe);
-    /* 8KB: fetch_with_delay + 唤醒时 p5_on_wake_word -> cJSON + WS 发送, 4KB 偏紧 */
-    if (xTaskCreatePinnedToCore(p5_wake_task, "p5_wake", 8192, NULL, 4, NULL, 0) != pdPASS) {
+    /* 8KB 栈在 PSRAM: 唤醒时 p5_on_wake_word -> cJSON + WS 发送, 4KB 偏紧 */
+    if (p5_task_create_psram(p5_wake_task, "p5_wake", 8192, NULL, 4,
+                             &s_wake_task_h, 0) != pdPASS) {
         ESP_LOGE(TAG, "p5_wake_task create failed");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "wake word ready: feed=%d samples/frame (%.0f ms)",
-             s_afe_feed_size, s_afe_feed_size * 1000.0f / AUDIO_SAMPLE_RATE);
+    ESP_LOGI(TAG, "wake word ready: detect=%d samples/frame (%.0f ms)",
+             s_wn_chunksize, s_wn_chunksize * 1000.0f / AUDIO_SAMPLE_RATE);
     return ESP_OK;
 }
 
@@ -1605,7 +1650,9 @@ static void p5_ble_start_adv(void)
     struct ble_gap_adv_params adv_params = { 0 };
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;  /* 无方向, 可连接 */
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;  /* 通用可发现 */
-    rc = ble_gap_adv_start(own_addr_type, NULL, 0 /* 永久 */, &adv_params,
+    /* 注意: NimBLE legacy 广播 duration_ms=0 会设置 0-tick 定时器立即结束广播,
+     * 必须传 BLE_HS_FOREVER 才是永久广播 (否则 ADV_COMPLETE 反复重启成死循环) */
+    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER /* 永久 */, &adv_params,
                            p5_ble_gap_event, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "BLE: adv start failed (%d)", rc);
@@ -1637,9 +1684,24 @@ static void p5_ble_host_task(void *param)
 
 static void p5_ble_init(void)
 {
-    esp_err_t ret = nimble_port_init();
+    /* 分步初始化 (与 nimble_port_init 内部一致), 便于定位卡点 */
+    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    ESP_LOGI(TAG, "BLE: controller init ...");
+    esp_err_t ret = esp_bt_controller_init(&bt_cfg);
+    ESP_LOGI(TAG, "BLE: controller init -> %s", esp_err_to_name(ret));
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "BLE: nimble_port_init failed (%s)", esp_err_to_name(ret));
+        return;
+    }
+    ESP_LOGI(TAG, "BLE: controller enable (BLE) ...");
+    ret = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    ESP_LOGI(TAG, "BLE: controller enable -> %s", esp_err_to_name(ret));
+    if (ret != ESP_OK) {
+        return;
+    }
+    ESP_LOGI(TAG, "BLE: nimble host init ...");
+    ret = esp_nimble_init();
+    ESP_LOGI(TAG, "BLE: nimble host init -> %s", esp_err_to_name(ret));
+    if (ret != ESP_OK) {
         return;
     }
     ble_hs_cfg.reset_cb = p5_ble_on_reset;
@@ -1681,19 +1743,22 @@ void app_main(void)
     }
 
     /* Phase 5: RX8025 RTC (断电保时) + 离线唤醒词 (WakeNet9, 失败均降级不阻塞) */
+    p5_log_heap("boot");
     p5_rtc_init();
     p5_wakeword_init();
+    p5_log_heap("after-wake");
 
     /* Phase 5: BLE 广播 (不依赖网络; 必须早于配网流程启动:
      * provisioning_enter() 阻塞不返回, 放末尾会导致配网模式下扫不到蓝牙) */
     p5_ble_init();
 
     /* Phase 5: TF 卡后台探测挂载 (无卡不阻塞开机); 栈 8K: 挂载+冒烟+USB MSC 启动 */
-    if (xTaskCreate(p5_sd_task, "p5_sd", 8192, NULL, 3, NULL) != pdPASS) {
+    if (p5_task_create_psram(p5_sd_task, "p5_sd", 8192, NULL, 3, NULL, tskNO_AFFINITY) != pdPASS) {
         ESP_LOGE(TAG, "p5_sd_task create failed");
     }
 
     /* LVGL */
+    p5_log_heap("pre-lvgl");
     ESP_ERROR_CHECK(lvgl_adapter_init());
 
     dev_display_lcd_config_t *lcd_cfg = NULL;
@@ -1711,7 +1776,7 @@ void app_main(void)
         /* 内部 RAM 吃紧 (~18KB 空闲): adapter 在 * _PARTIAL 模式下的绘制缓冲固定走内部 SRAM,
          * 默认 50 行 = 1024*50*2 = 100KB。这里降到 20 行 (~40KB), 省出 60KB 给 WiFi/lwIP/任务栈,
          * 3 帧 RGB framebuffer 在 PSRAM 里, 不受影响。 */
-        disp_cfg.profile.buffer_height = 20;
+        disp_cfg.profile.buffer_height = 12;
 #else
         ESP_LOGE(TAG, "RGB support not enabled");
         return;
@@ -1742,6 +1807,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(esp_lv_adapter_start());
     create_chat_ui();
+    p5_log_heap("post-ui");
 
     /* netif/lwIP + 事件循环 + 小智事件 + IP 事件 (顺序: netif 必须先于事件循环与 WiFi) */
     ESP_ERROR_CHECK(esp_netif_init());
@@ -1754,8 +1820,10 @@ void app_main(void)
         IP_EVENT, IP_EVENT_STA_LOST_IP, &p4_ip_event_handler, NULL, NULL));
 
     /* Phase 5: 以太网 (IP101/RMII)。以太网优先, Wi-Fi 回退 */
+    p5_log_heap("pre-eth");
     ret = p5_eth_init();
     uint8_t eth_inited = (ret == ESP_OK);
+    p5_log_heap("post-eth");
 
     /* Phase 5: 若以太网已初始化, 给 DHCP 一个短窗口 (最长 5s) 先拿 IP;
      * 拿到则完全跳过 Wi-Fi 连接与配网。以太网初始化失败时零开销直接走 Wi-Fi。 */
@@ -1781,8 +1849,13 @@ void app_main(void)
     }
 
     p4_read_server_desc();
+    p5_log_heap("post-wifi");
     ESP_LOGI(TAG, "server desc: %s", s_server_desc);
 
+    /* 注意: chat_conn 栈必须在内部 RAM —— 它会调用 p4_read_app_cfg()/NVS 读写
+     * (nvs_get_str/nvs_set_str -> 关 flash cache), 而 cache-disable 时当前任务
+     * 栈若在 PSRAM 会直接触发 assert esp_task_stack_is_sane_cache_disabled()。
+     * 独立 WakeNet 已省出 ~52KB 内部 RAM, 12KB 内部栈放得下。 */
     if (xTaskCreatePinnedToCore(p4_chat_connect_task, "chat_conn", 12288, NULL, 5, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "chat_connect_task create failed");
     }

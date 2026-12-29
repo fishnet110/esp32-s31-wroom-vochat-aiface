@@ -70,7 +70,7 @@ CONFIG_LWIP_SNTP_MAX_SERVERS=2
 # "你好小智" (wn9_nihaoxiaozhi_tts). 模型数据从 flash model 分区读取
 # (MODEL_DATA_PATH 默认 MODEL_IN_FLASH); 模型镜像用 esp-sr 自带
 # model/pack_model.py 打包后烧到 model 分区偏移.
-CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y
+CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=y
 
 # ============ Phase 5: USB MSC (TF 卡 -> PC U盘) ============
 # 高速 Type-C 口 (HS OTG, 与烧录用的 Serial/JTAG 口物理分离).
@@ -85,3 +85,15 @@ CONFIG_TINYUSB_MSC_BUFSIZE=4096
 CONFIG_BT_ENABLED=y
 CONFIG_BT_BLUEDROID_ENABLED=n
 CONFIG_BT_NIMBLE_ENABLED=y
+
+# Phase 5: 内部 RAM 预算控制 (BLE + WiFi + 独立 WakeNet 共存实测配置)
+# NimBLE host 内存放 PSRAM (~省 12KB 内部 RAM)
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# WiFi 缓冲减量 (esp_wifi_init 峰值需 ~52KB 内部 RAM, 默认缓冲放不下)
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=10
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=8192
+# 省掉 SAE/WPA3 相关内存 (配网 SoftAP 用 WPA2 即可)
+# CONFIG_ESP_WIFI_ENABLE_SAE_PK is not set
+# CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT is not set
